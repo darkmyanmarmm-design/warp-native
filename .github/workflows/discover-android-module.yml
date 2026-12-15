@@ -1,0 +1,79 @@
+name: Discover Android module
+
+on:
+  workflow_dispatch:
+
+env:
+  ENGINE_REPO: GeorgeXie2333/usque-app
+  ENGINE_REF: main
+
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout engine sources
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.ENGINE_REPO }}
+          ref: ${{ env.ENGINE_REF }}
+
+      - name: Print Android module facts
+        run: |
+          set +e
+          S="$GITHUB_STEP_SUMMARY"
+          A=apps/usque_gui/android
+          KT=$A/app/src/main/kotlin/io/github/georgexie2333/usque
+          SVC=$KT/UsqueVpnService.kt
+          HND=$KT/AndroidEngineMethodHandler.kt
+          CLI=$KT/VpnControlClient.kt
+          sec() { { echo; echo "### $1"; echo '```'; } >> "$S"; }
+          end() { echo '```' >> "$S"; }
+
+          sec "P1. Files that import Flutter"
+          grep -rl 'io\.flutter' $A/app/src/main >> "$S"; end
+
+          sec "P2. Kotlin files with line counts"
+          find $KT -name '*.kt' -exec wc -l {} + | sort -rn | head -n 120 >> "$S"; end
+
+          sec "P3. Declared classes/objects/interfaces (main)"
+          grep -rnE '^(internal |public |private |data |sealed |abstract |open |enum )*(class|object|interface) ' \
+            --include='*.kt' $KT | sed "s#$KT/##" | head -n 260 >> "$S"; end
+
+          sec "P4. UsqueVpnService.kt imports"
+          grep -n '^import' $SVC >> "$S"; end
+
+          sec "P5. UsqueVpnService.kt constants, actions, message ids"
+          grep -nE 'ACTION_|const val|MSG_|EXTRA_' $SVC | head -n 160 >> "$S"; end
+
+          sec "P6. onStartCommand and onBind"
+          grep -n -A70 'override fun onStartCommand' $SVC | head -n 140 >> "$S"
+          echo '-----' >> "$S"
+          grep -n -A40 'override fun onBind' $SVC | head -n 80 >> "$S"; end
+
+          sec "P7. connectLastProfile"
+          grep -n -B2 -A80 'fun connectLastProfile' $SVC | head -n 140 >> "$S"; end
+
+          sec "P8. VpnControlClient.kt"
+          head -c 30000 $CLI >> "$S"; end
+
+          sec "P9. AndroidEngineMethodHandler.kt header and method names"
+          head -n 90 $HND >> "$S"
+          echo '-----' >> "$S"
+          grep -nE '^\s+"[a-zA-Z0-9_]+"( *, *"[a-zA-Z0-9_]+")* *->' $HND | head -n 150 >> "$S"; end
+
+          sec "P10. Registration and identity storage (handler lines 1380-1560)"
+          sed -n '1380,1560p' $HND >> "$S"; end
+
+          sec "P11. Where profile commands are defined"
+          grep -rn 'list_profiles' crates $A --include='*.rs' --include='*.kt' | head -n 30 >> "$S"; end
+
+          sec "P12. Gradle: dependencies, versions"
+          sed -n '/^dependencies/,$p' $A/app/build.gradle.kts | head -n 60 >> "$S"
+          echo '-----' >> "$S"
+          head -n 80 $A/build.gradle.kts $A/settings.gradle.kts $A/gradle/wrapper/gradle-wrapper.properties 2>&1 >> "$S"; end
+
+          sec "P13. Manifest (lines 1-60)"
+          sed -n '1,60p' $A/app/src/main/AndroidManifest.xml >> "$S"; end
+
+          sec "P14. Resources"
+          find $A/app/src/main/res -type f | sed "s#$A/app/src/main/##" | head -n 120 >> "$S"; end
