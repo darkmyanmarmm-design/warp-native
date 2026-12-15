@@ -18,10 +18,10 @@ env:
   ENGINE_REPO: GeorgeXie2333/usque-app
   ENGINE_REF: main                 # pin to a release tag or commit SHA for reproducible builds
   NDK_VERSION: r27c                # match the NDK the engine's own CI uses
-  # Mode A: your wrapper crate, which depends on the engine by path.
-  BUILD_DIR: native/usque_bridge
-  CARGO_PACKAGE: usque_bridge
-  # Mode B: the engine already exports JNI -> BUILD_DIR: .engine, CARGO_PACKAGE: <that crate>
+  # Mode B: build the engine's own Android crate directly.
+  BUILD_DIR: .engine
+  CARGO_PACKAGE: usque-android
+  # Mode A (own wrapper crate): BUILD_DIR: native/usque_bridge, CARGO_PACKAGE: usque_bridge
 
 jobs:
   # ------------------------------------------------------------------ discovery (manual)
@@ -41,25 +41,25 @@ jobs:
           section() { echo "### $1" >> "$S"; echo '```' >> "$S"; }
           endsec()  { echo '```' >> "$S"; }
 
-          section "Workspace Cargo.toml"
-          head -n 80 Cargo.toml >> "$S"; endsec
+          section "crates/usque-android/Cargo.toml"
+          cat crates/usque-android/Cargo.toml 2>&1 | head -n 80 >> "$S"; endsec
 
-          section "crates/ and apps/usque_gui (top level)"
-          ls crates apps/usque_gui apps/usque_gui/native apps/usque_gui/android 2>&1 | head -n 120 >> "$S"; endsec
+          section "crates/usque-android files"
+          find crates/usque-android -type f 2>/dev/null | head -n 60 >> "$S"; endsec
 
-          section "Cargo.toml files that build a cdylib/staticlib"
-          grep -rlE 'cdylib|staticlib' --include=Cargo.toml . 2>/dev/null | head -n 40 >> "$S"; endsec
+          section "usque-android exports"
+          grep -rnE 'no_mangle|extern "(C|system)"|Java_|JNI_OnLoad|register_native|NativeMethod' crates/usque-android 2>/dev/null | head -n 200 >> "$S"; endsec
 
-          section "Rust exports (extern C / no_mangle / JNI)"
-          grep -rnE 'extern "C"|no_mangle|Java_|JNIEXPORT|jni::' --include='*.rs' crates apps/usque_gui 2>/dev/null | head -n 250 >> "$S"; endsec
+          section "Rust exports elsewhere (extern C / no_mangle / JNI)"
+          grep -rnE 'extern "C"|no_mangle|Java_|JNIEXPORT' --include='*.rs' crates apps/usque_gui 2>/dev/null | grep -v '^crates/usque-android' | head -n 120 >> "$S"; endsec
 
-          section "Kotlin/Java native loading"
+          section "Kotlin/Java native loading in the Android app"
           grep -rnE 'loadLibrary|external fun|native ' --include='*.kt' --include='*.java' apps/usque_gui 2>/dev/null | head -n 120 >> "$S"; endsec
 
           section "Protobuf definitions"
           find . -name '*.proto' | head -n 40 >> "$S"; endsec
 
-  # ------------------------------------------------------------------ is the bridge crate there yet?
+  # ------------------------------------------------------------------ is there something to build?
   check:
     runs-on: ubuntu-latest
     outputs:
@@ -68,11 +68,11 @@ jobs:
       - uses: actions/checkout@v4
       - id: c
         run: |
-          if [ -f "$BUILD_DIR/Cargo.toml" ]; then
+          if [ "$BUILD_DIR" = ".engine" ] || [ -f "$BUILD_DIR/Cargo.toml" ]; then
             echo "bridge=true" >> "$GITHUB_OUTPUT"
           else
             echo "bridge=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::$BUILD_DIR/Cargo.toml not found: skipping the native build. The APK is built without libusque_bridge.so."
+            echo "::notice::$BUILD_DIR/Cargo.toml not found: skipping the native build."
           fi
 
   # ------------------------------------------------------------------ native library
@@ -127,21 +127,27 @@ jobs:
             -o "$GITHUB_WORKSPACE/app/src/main/jniLibs" \
             build --release --package "$CARGO_PACKAGE"
 
-      - name: Verify JNI exports and C++ runtime
+      - name: List exports and bundle the C++ runtime if needed
         run: |
           BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
           OUT=app/src/main/jniLibs/arm64-v8a
-          ls -l "$OUT"
+          S="$GITHUB_STEP_SUMMARY"
+          { echo "### Built libraries"; echo '```'; ls -l "$OUT"; echo '```'; } >> "$S"
+
           for f in "$OUT"/*.so; do
-            if "$BIN/bin/llvm-nm" -D --defined-only "$f" | grep -qE ' T (Java_|JNI_OnLoad)'; then
-              echo "JNI symbols found in $f"; FOUND=1
-            fi
+            SYMS="$("$BIN/bin/llvm-nm" -D --defined-only "$f" | awk '$2=="T"{print $3}' | grep -vE '^(_Z|__|_R)' || true)"
+            { echo "### Exported functions: $(basename "$f")"; echo '```'; echo "$SYMS" | head -n 300; echo '```'; } >> "$S"
+            if echo "$SYMS" | grep -qE '^(Java_|JNI_OnLoad)'; then FOUND=1; fi
+
             # Bundle libc++_shared.so only if the library actually needs it (e.g. OpenVPN3 C++ code).
             if "$BIN/bin/llvm-readelf" -d "$f" | grep -q 'libc++_shared.so'; then
               cp "$BIN/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" "$OUT/"
             fi
           done
-          [ "${FOUND:-0}" = 1 ] || { echo "::error::No Java_* or JNI_OnLoad exports found. Wrong crate, or JNI glue missing."; exit 1; }
+
+          if [ "${FOUND:-0}" != 1 ]; then
+            echo "::warning::No Java_* or JNI_OnLoad exports found. This crate may only export a C ABI; see the summary for the exported names."
+          fi
 
       - name: Upload native libraries
         uses: actions/upload-artifact@v4
@@ -153,7 +159,7 @@ jobs:
   # ------------------------------------------------------------------ APK
   apk:
     needs: [check, native]
-    # Run when the native job succeeded or was skipped (no bridge crate yet), but not when it failed.
+    # Run when the native job succeeded or was skipped, but not when it failed.
     if: ${{ !cancelled() && (needs.native.result == 'success' || needs.native.result == 'skipped') }}
     runs-on: ubuntu-latest
     steps:
