@@ -1,0 +1,2 @@
+-keep class app.warpnative.engine.UsqueNative { *; }
+-keepclasseswithmembernames class * { native <methods>; }
