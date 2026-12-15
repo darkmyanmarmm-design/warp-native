@@ -8,9 +8,9 @@ import app.warpnative.vpn.UsqueVpnService
  */
 object UsqueNative {
     const val LIBRARY = "usque_bridge"
-    const val MISSING =
-        "The native engine (lib$LIBRARY.so) is not in this build. Run the native CI job and rebuild."
-
+        const val MISSING =
+        "The native engine (lib$LIBRARY.so) isn't bundled in this build yet. " +
+            "Add the Rust bridge crate at native/usque_bridge and let the native CI job build it."
     @Volatile private var loaded: Boolean? = null
 
     fun isAvailable(): Boolean {
