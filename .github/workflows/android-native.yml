@@ -1,0 +1,139 @@
+name: Android Native Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write   # attach APKs to releases on tags
+
+env:
+  ENGINE_REPO: GeorgeXie2333/usque-app
+  ENGINE_REF: main                 # pin to a release tag or commit SHA for reproducible builds
+  NDK_VERSION: r27c                # match the NDK the engine's own CI uses
+  # Mode A (recommended): your wrapper crate, which depends on the engine by path.
+  BUILD_DIR: native/usque_bridge
+  CARGO_PACKAGE: usque_bridge
+  # Mode B: the engine already exports JNI -> BUILD_DIR: .engine, CARGO_PACKAGE: <that crate>
+
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout app
+        uses: actions/checkout@v4
+
+      - name: Checkout engine sources
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.ENGINE_REPO }}
+          ref: ${{ env.ENGINE_REF }}
+          path: .engine
+          submodules: recursive
+
+      - name: Install the engine's pinned Rust toolchain
+        run: |
+          [ "$BUILD_DIR" = ".engine" ] || cp .engine/rust-toolchain.toml "$BUILD_DIR/rust-toolchain.toml"
+          cd "$BUILD_DIR"
+          rustup toolchain install --profile minimal || rustup show   # rustup >= 1.28 reads rust-toolchain.toml
+          rustup target add aarch64-linux-android
+          rustc --version
+
+      - name: Set up Android NDK
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: ${{ env.NDK_VERSION }}
+          add-to-path: false
+
+      - name: Export NDK path
+        run: echo "ANDROID_NDK_HOME=${{ steps.ndk.outputs.ndk-path }}" >> "$GITHUB_ENV"
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ env.BUILD_DIR }}
+
+      - name: Build native library (arm64-v8a)
+        working-directory: ${{ env.BUILD_DIR }}
+        run: |
+          cargo ndk -t arm64-v8a --platform 26 \
+            -o "$GITHUB_WORKSPACE/app/src/main/jniLibs" \
+            build --release --package "$CARGO_PACKAGE"
+
+      - name: Verify JNI exports and C++ runtime
+        run: |
+          BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
+          OUT=app/src/main/jniLibs/arm64-v8a
+          ls -l "$OUT"
+          for f in "$OUT"/*.so; do
+            if "$BIN/bin/llvm-nm" -D --defined-only "$f" | grep -qE ' T (Java_|JNI_OnLoad)'; then
+              echo "JNI symbols found in $f"; FOUND=1
+            fi
+            # Bundle libc++_shared.so only if the library actually needs it (e.g. OpenVPN3 C++ code).
+            if "$BIN/bin/llvm-readelf" -d "$f" | grep -q 'libc++_shared.so'; then
+              cp "$BIN/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" "$OUT/"
+            fi
+          done
+          [ "${FOUND:-0}" = 1 ] || { echo "::error::No Java_* or JNI_OnLoad exports found. Wrong crate, or JNI glue missing."; exit 1; }
+
+      - name: Upload native libraries
+        uses: actions/upload-artifact@v4
+        with:
+          name: jnilibs
+          path: app/src/main/jniLibs
+          if-no-files-found: error
+
+  apk:
+    needs: native
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: jnilibs
+          path: app/src/main/jniLibs
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Accept Android SDK licenses
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          mkdir -p "$SDK_ROOT/licenses"
+          echo -e "\n24333f8a63b6825ea9c5514f83c2829b004d1fee" > "$SDK_ROOT/licenses/android-sdk-license"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Select Gradle command
+        run: |
+          if [ -f ./gradlew ]; then chmod +x ./gradlew; echo "GRADLE_CMD=./gradlew" >> "$GITHUB_ENV"
+          else echo "GRADLE_CMD=gradle" >> "$GITHUB_ENV"; fi
+
+      - name: Build APKs
+        run: $GRADLE_CMD assembleDebug assembleRelease --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: warp-native-apks
+          path: app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
+
+      - name: Attach APKs to release (tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: app/build/outputs/apk/release/*.apk
+          generate_release_notes: true
