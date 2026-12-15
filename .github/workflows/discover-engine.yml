@@ -1,0 +1,76 @@
+name: Discover engine interface
+
+on:
+  workflow_dispatch:
+
+env:
+  ENGINE_REPO: GeorgeXie2333/usque-app
+  ENGINE_REF: main
+
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout engine sources
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.ENGINE_REPO }}
+          ref: ${{ env.ENGINE_REF }}
+
+      - name: Print engine interface
+        run: |
+          set +e
+          S="$GITHUB_STEP_SUMMARY"
+          LIB=crates/usque-android/src/lib.rs
+          SVC="$(find apps/usque_gui/android -name UsqueVpnService.kt | head -n1)"
+          sec() { { echo; echo "### $1"; echo '```'; } >> "$S"; }
+          end() { echo '```' >> "$S"; }
+          show() {
+            p="$(find apps/usque_gui/android -name "$1" -not -path '*/build/*' | head -n1)"
+            sec "$1 ($p)"
+            if [ -n "$p" ]; then head -c "$2" "$p" >> "$S"; else echo "not found" >> "$S"; fi
+            end
+          }
+
+          sec "A1. JNI method/signature strings the Rust side uses (callbacks into Kotlin)"
+          grep -rhoE 'jni_(str|sig)!\("[^"]*"\)' crates/usque-android/src | sort | uniq -c | sort -rn | head -n 100 >> "$S"; end
+
+          sec "A2. Callback sites around lib.rs:286 and lib.rs:386"
+          { sed -n '270,300p' "$LIB"; echo '-----'; sed -n '375,400p' "$LIB"; } >> "$S"; end
+
+          show ChainProfileCipher.kt 20000
+
+          sec "B1. nativeInitializeChainCrypto (Rust)"
+          grep -n -A30 'nativeInitializeChainCrypto' "$LIB" | head -n 80 >> "$S"; end
+
+          sec "C1. native_start body (lib.rs 202-315)"
+          sed -n '202,315p' "$LIB" >> "$S"; end
+
+          sec "C2. start_engine (lib.rs 4064-4200)"
+          sed -n '4064,4200p' "$LIB" >> "$S"; end
+
+          sec "C3. Profile structs in usque-android"
+          grep -n -B1 -A30 'struct .*Profile' "$LIB" | head -n 250 >> "$S"; end
+
+          sec "D1. engine_snapshot and snapshot structs"
+          { grep -n -A40 'fn engine_snapshot' "$LIB" | head -n 100
+            echo '-----'
+            grep -rn -A45 'pub struct .*Snapshot' crates/usque-android/src crates/usque-core/src | head -n 220; } >> "$S"; end
+
+          show AndroidVpnProfile.kt 20000
+          show WarpAddressAssignment.kt 12000
+
+          sec "E1. registerConsumerWarp flow and secret storage (Kotlin)"
+          grep -rn -B4 -A30 'registerConsumerWarp(' apps/usque_gui/android --include=*.kt | head -n 160 >> "$S"; end
+
+          sec "E2. TUN builder in UsqueVpnService.kt"
+          if [ -n "$SVC" ]; then grep -n -B6 -A50 'Builder()' "$SVC" | head -n 220 >> "$S"; else echo "not found" >> "$S"; fi; end
+
+          sec "F1. Manifest (lines 60-110)"
+          M="$(find apps/usque_gui/android -name AndroidManifest.xml -path '*src/main*' | head -n1)"
+          sed -n '60,110p' "$M" >> "$S"; end
+
+          sec "F2. Android module build files and R8 rules"
+          for f in apps/usque_gui/android/app/build.gradle.kts apps/usque_gui/android/app/build.gradle apps/usque_gui/android/app/proguard-rules.pro; do
+            [ -f "$f" ] && { echo "--- $f"; head -c 6000 "$f"; echo; }
+          done >> "$S"; end
