@@ -5,6 +5,11 @@ on:
     branches: [main]
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      discover:
+        description: "Print the engine's FFI surface into the run summary"
+        type: boolean
+        default: false
 
 permissions:
   contents: write   # attach APKs to releases on tags
@@ -13,13 +18,67 @@ env:
   ENGINE_REPO: GeorgeXie2333/usque-app
   ENGINE_REF: main                 # pin to a release tag or commit SHA for reproducible builds
   NDK_VERSION: r27c                # match the NDK the engine's own CI uses
-  # Mode A (recommended): your wrapper crate, which depends on the engine by path.
+  # Mode A: your wrapper crate, which depends on the engine by path.
   BUILD_DIR: native/usque_bridge
   CARGO_PACKAGE: usque_bridge
   # Mode B: the engine already exports JNI -> BUILD_DIR: .engine, CARGO_PACKAGE: <that crate>
 
 jobs:
+  # ------------------------------------------------------------------ discovery (manual)
+  discover:
+    if: github.event_name == 'workflow_dispatch' && inputs.discover
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout engine sources
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.ENGINE_REPO }}
+          ref: ${{ env.ENGINE_REF }}
+
+      - name: Print FFI surface
+        run: |
+          S="$GITHUB_STEP_SUMMARY"
+          section() { echo "### $1" >> "$S"; echo '```' >> "$S"; }
+          endsec()  { echo '```' >> "$S"; }
+
+          section "Workspace Cargo.toml"
+          head -n 80 Cargo.toml >> "$S"; endsec
+
+          section "crates/ and apps/usque_gui (top level)"
+          ls crates apps/usque_gui apps/usque_gui/native apps/usque_gui/android 2>&1 | head -n 120 >> "$S"; endsec
+
+          section "Cargo.toml files that build a cdylib/staticlib"
+          grep -rlE 'cdylib|staticlib' --include=Cargo.toml . 2>/dev/null | head -n 40 >> "$S"; endsec
+
+          section "Rust exports (extern C / no_mangle / JNI)"
+          grep -rnE 'extern "C"|no_mangle|Java_|JNIEXPORT|jni::' --include='*.rs' crates apps/usque_gui 2>/dev/null | head -n 250 >> "$S"; endsec
+
+          section "Kotlin/Java native loading"
+          grep -rnE 'loadLibrary|external fun|native ' --include='*.kt' --include='*.java' apps/usque_gui 2>/dev/null | head -n 120 >> "$S"; endsec
+
+          section "Protobuf definitions"
+          find . -name '*.proto' | head -n 40 >> "$S"; endsec
+
+  # ------------------------------------------------------------------ is the bridge crate there yet?
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      bridge: ${{ steps.c.outputs.bridge }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: c
+        run: |
+          if [ -f "$BUILD_DIR/Cargo.toml" ]; then
+            echo "bridge=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "bridge=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::$BUILD_DIR/Cargo.toml not found: skipping the native build. The APK is built without libusque_bridge.so."
+          fi
+
+  # ------------------------------------------------------------------ native library
   native:
+    needs: check
+    if: needs.check.outputs.bridge == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout app
@@ -91,13 +150,18 @@ jobs:
           path: app/src/main/jniLibs
           if-no-files-found: error
 
+  # ------------------------------------------------------------------ APK
   apk:
-    needs: native
+    needs: [check, native]
+    # Run when the native job succeeded or was skipped (no bridge crate yet), but not when it failed.
+    if: ${{ !cancelled() && (needs.native.result == 'success' || needs.native.result == 'skipped') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/download-artifact@v4
+      - name: Download native libraries
+        if: needs.native.result == 'success'
+        uses: actions/download-artifact@v4
         with:
           name: jnilibs
           path: app/src/main/jniLibs
