@@ -1,4 +1,4 @@
-name: Discover Android module
+name: Discover facade inputs
 
 on:
   workflow_dispatch:
@@ -17,7 +17,7 @@ jobs:
           repository: ${{ env.ENGINE_REPO }}
           ref: ${{ env.ENGINE_REF }}
 
-      - name: Print Android module facts
+      - name: Print facade inputs
         run: |
           set +e
           S="$GITHUB_STEP_SUMMARY"
@@ -25,55 +25,57 @@ jobs:
           KT=$A/app/src/main/kotlin/io/github/georgexie2333/usque
           SVC=$KT/UsqueVpnService.kt
           HND=$KT/AndroidEngineMethodHandler.kt
-          CLI=$KT/VpnControlClient.kt
+          LIB=crates/usque-android/src/lib.rs
           sec() { { echo; echo "### $1"; echo '```'; } >> "$S"; }
           end() { echo '```' >> "$S"; }
+          dump() {
+            sec "$1 ($2)"
+            if [ -f "$2" ]; then head -c "$3" "$2" >> "$S"; else echo "not found" >> "$S"; fi
+            end
+          }
 
-          sec "P1. Files that import Flutter"
-          grep -rl 'io\.flutter' $A/app/src/main >> "$S"; end
+          sec "Q1. Flutter-coupled classes still used by other files"
+          for f in $(grep -rl 'io\.flutter' $KT); do
+            for n in $(grep -oE '^(internal |public )?(class|object|interface) [A-Za-z0-9_]+' "$f" | awk '{print $NF}'); do
+              hits=$(grep -rlw "$n" $KT --include='*.kt' | grep -v "$f" | xargs -r -n1 basename | tr '\n' ' ')
+              echo "$n ($(basename $f)) <- $hits"
+            done
+          done >> "$S"; end
 
-          sec "P2. Kotlin files with line counts"
-          find $KT -name '*.kt' -exec wc -l {} + | sort -rn | head -n 120 >> "$S"; end
+          sec "Q2. Service methods kept for Rust (@Keep)"
+          grep -n -B1 -A4 '@Keep' $SVC | head -n 240 >> "$S"; end
 
-          sec "P3. Declared classes/objects/interfaces (main)"
-          grep -rnE '^(internal |public |private |data |sealed |abstract |open |enum )*(class|object|interface) ' \
-            --include='*.kt' $KT | sed "s#$KT/##" | head -n 260 >> "$S"; end
+          sec "Q3. Rust -> service callback names with signatures"
+          grep -n -A3 'jni_str!("' $LIB | grep -E 'jni_str!|jni_sig!' | head -n 140 >> "$S"; end
 
-          sec "P4. UsqueVpnService.kt imports"
-          grep -n '^import' $SVC >> "$S"; end
+          sec "Q4. Control messenger handler and snapshot replies"
+          { sed -n '195,300p' $SVC; echo '-----'; sed -n '3135,3230p' $SVC; } >> "$S"; end
 
-          sec "P5. UsqueVpnService.kt constants, actions, message ids"
-          grep -nE 'ACTION_|const val|MSG_|EXTRA_' $SVC | head -n 160 >> "$S"; end
+          dump "Q5a. ServiceSnapshotState.kt" $KT/ServiceSnapshotState.kt 14000
+          dump "Q5b. ServiceSnapshotPublisher.kt" $KT/ServiceSnapshotPublisher.kt 2000
+          dump "Q6. AndroidVpnConfiguration.kt" $KT/AndroidVpnConfiguration.kt 16000
 
-          sec "P6. onStartCommand and onBind"
-          grep -n -A70 'override fun onStartCommand' $SVC | head -n 140 >> "$S"
-          echo '-----' >> "$S"
-          grep -n -A40 'override fun onBind' $SVC | head -n 80 >> "$S"; end
+          sec "Q7. Rust AndroidProfile struct"
+          sed -n '1517,1660p' $LIB >> "$S"; end
 
-          sec "P7. connectLastProfile"
-          grep -n -B2 -A80 'fun connectLastProfile' $SVC | head -n 140 >> "$S"; end
+          dump "Q8a. InitialIdentityCoordinator.kt" $KT/InitialIdentityCoordinator.kt 14000
+          dump "Q8b. InitialIdentityCandidate.kt" $KT/InitialIdentityCandidate.kt 6000
 
-          sec "P8. VpnControlClient.kt"
-          head -c 30000 $CLI >> "$S"; end
+          sec "Q9. Handler: identity, profile and connect functions"
+          for fn in initializeIdentity getInitialIdentityState connect provisionIdentity createProfileWithIdentity consumerIdentityMetadata; do
+            echo "=== $fn ==="
+            grep -n -A70 "fun $fn" $HND | head -n 90
+          done >> "$S"; end
 
-          sec "P9. AndroidEngineMethodHandler.kt header and method names"
-          head -n 90 $HND >> "$S"
-          echo '-----' >> "$S"
-          grep -nE '^\s+"[a-zA-Z0-9_]+"( *, *"[a-zA-Z0-9_]+")* *->' $HND | head -n 150 >> "$S"; end
+          dump "Q10. SecureIdentityStore.kt" $KT/SecureIdentityStore.kt 10000
 
-          sec "P10. Registration and identity storage (handler lines 1380-1560)"
-          sed -n '1380,1560p' $HND >> "$S"; end
+          dump "Q11a. NetworkSettingsFields.kt" $KT/NetworkSettingsFields.kt 4000
+          sec "Q11b. kill_switch / ip_policy in the Rust crate"
+          grep -n 'kill_switch\|ip_policy' $LIB | head -n 30 >> "$S"; end
 
-          sec "P11. Where profile commands are defined"
-          grep -rn 'list_profiles' crates $A --include='*.rs' --include='*.kt' | head -n 30 >> "$S"; end
+          sec "Q12. Resources the Kotlin sources reference"
+          grep -rhoE 'R\.(string|drawable|mipmap|color|xml|style|layout)\.[A-Za-z0-9_]+' $KT | sort -u >> "$S"; end
 
-          sec "P12. Gradle: dependencies, versions"
-          sed -n '/^dependencies/,$p' $A/app/build.gradle.kts | head -n 60 >> "$S"
-          echo '-----' >> "$S"
-          head -n 80 $A/build.gradle.kts $A/settings.gradle.kts $A/gradle/wrapper/gradle-wrapper.properties 2>&1 >> "$S"; end
-
-          sec "P13. Manifest (lines 1-60)"
-          sed -n '1,60p' $A/app/src/main/AndroidManifest.xml >> "$S"; end
-
-          sec "P14. Resources"
-          find $A/app/src/main/res -type f | sed "s#$A/app/src/main/##" | head -n 120 >> "$S"; end
+          dump "Q13a. UsqueApplication.kt" $KT/UsqueApplication.kt 2500
+          dump "Q13b. gradle.properties" $A/gradle.properties 3000
+          dump "Q13c. AndroidLocaleController.kt" $KT/AndroidLocaleController.kt 4500
