@@ -5,87 +5,23 @@ on:
     branches: [main]
     tags: ["v*"]
   workflow_dispatch:
-    inputs:
-      discover:
-        description: "Print the engine's FFI surface into the run summary"
-        type: boolean
-        default: false
 
 permissions:
   contents: write   # attach APKs to releases on tags
 
 env:
   ENGINE_REPO: GeorgeXie2333/usque-app
-  ENGINE_REF: main                 # pin to a release tag or commit SHA for reproducible builds
-  NDK_VERSION: r27c                # match the NDK the engine's own CI uses
-  # Build the engine's own Android crate directly.
+  ENGINE_REF: main                 # pin to a release tag or commit SHA once the build is green
+  NDK_VERSION: r27c
+  GRADLE_VERSION: "9.5.1"          # AGP 9.1.1 needs Gradle 9.x
   BUILD_DIR: .engine
   CARGO_PACKAGE: usque-android
 
 jobs:
-  # ------------------------------------------------------------------ discovery (manual)
-  discover:
-    if: github.event_name == 'workflow_dispatch' && inputs.discover
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout engine sources
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ env.ENGINE_REPO }}
-          ref: ${{ env.ENGINE_REF }}
-
-      - name: Print FFI surface
-        run: |
-          S="$GITHUB_STEP_SUMMARY"
-          LIB=crates/usque-android/src/lib.rs
-          KT="$(find apps/usque_gui/android -name NativeEngine.kt | head -n1)"
-          SVC="$(find apps/usque_gui/android -name UsqueVpnService.kt | head -n1)"
-          MAN="$(find apps/usque_gui/android -name AndroidManifest.xml -path '*src/main*' | head -n1)"
-          section() { echo "### $1" >> "$S"; echo '```' >> "$S"; }
-          endsec()  { echo '```' >> "$S"; }
-
-          section "1. NativeEngine.kt ($KT)"
-          if [ -n "$KT" ]; then head -c 40000 "$KT" >> "$S"; else echo "not found" >> "$S"; fi; endsec
-
-          section "2. JNI function signatures ($LIB)"
-          grep -n -A10 -E 'fn Java_io_github' "$LIB" 2>&1 | head -n 500 >> "$S"; endsec
-
-          section "3. Rust -> Kotlin callbacks (socket protect etc.)"
-          grep -rnE 'find_class|call_method|call_static_method|get_static_method|FindClass|"io/github' \
-            crates/usque-android crates/usque-platform 2>/dev/null | head -n 80 >> "$S"; endsec
-
-          section "4. NativeEngine calls in UsqueVpnService.kt"
-          if [ -n "$SVC" ]; then
-            grep -n -B2 -A12 -E 'NativeEngine\.(start|startProxy|attachTun|detachTun|stop|stopConfirmed|isReady|snapshot|reconfigure|cancel|notifyNetworkChanged|registerConsumerWarp|networkSettings|applyProfileCommand)' "$SVC" | head -n 450 >> "$S"
-          else echo "not found" >> "$S"; fi; endsec
-
-          section "5. AndroidManifest: services, process, permissions"
-          if [ -n "$MAN" ]; then grep -n -E '<service|android:process|foregroundServiceType|BIND_VPN|<uses-permission|<property' "$MAN" >> "$S"; else echo "not found" >> "$S"; fi; endsec
-
-          section "6. usque-android Cargo.toml"
-          head -n 60 crates/usque-android/Cargo.toml >> "$S"; endsec
-
-  # ------------------------------------------------------------------ is there something to build?
-  check:
+  native:
     runs-on: ubuntu-latest
     outputs:
-      bridge: ${{ steps.c.outputs.bridge }}
-    steps:
-      - uses: actions/checkout@v4
-      - id: c
-        run: |
-          if [ "$BUILD_DIR" = ".engine" ] || [ -f "$BUILD_DIR/Cargo.toml" ]; then
-            echo "bridge=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "bridge=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::$BUILD_DIR/Cargo.toml not found: skipping the native build."
-          fi
-
-  # ------------------------------------------------------------------ native library
-  native:
-    needs: check
-    if: needs.check.outputs.bridge == 'true'
-    runs-on: ubuntu-latest
+      engine_sha: ${{ steps.sha.outputs.sha }}
     steps:
       - name: Checkout app
         uses: actions/checkout@v4
@@ -98,9 +34,12 @@ jobs:
           path: .engine
           submodules: recursive
 
+      - name: Record engine commit
+        id: sha
+        run: echo "sha=$(git -C .engine rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
       - name: Install the engine's pinned Rust toolchain
         run: |
-          [ "$BUILD_DIR" = ".engine" ] || cp .engine/rust-toolchain.toml "$BUILD_DIR/rust-toolchain.toml"
           cd "$BUILD_DIR"
           rustup toolchain install --profile minimal || rustup show
           rustup target add aarch64-linux-android
@@ -139,7 +78,6 @@ jobs:
           OUT=app/src/main/jniLibs/arm64-v8a
           S="$GITHUB_STEP_SUMMARY"
           { echo "### Built libraries"; echo '```'; ls -l "$OUT"; echo '```'; } >> "$S"
-
           for f in "$OUT"/*.so; do
             SYMS="$("$BIN/bin/llvm-nm" -D --defined-only "$f" | awk '$2=="T"{print $3}' | grep -vE '^(_Z|__|_R)' || true)"
             { echo "### Exported functions: $(basename "$f")"; echo '```'; echo "$SYMS" | head -n 300; echo '```'; } >> "$S"
@@ -155,16 +93,25 @@ jobs:
           path: app/src/main/jniLibs
           if-no-files-found: error
 
-  # ------------------------------------------------------------------ APK
   apk:
-    needs: [check, native]
-    if: ${{ !cancelled() && (needs.native.result == 'success' || needs.native.result == 'skipped') }}
+    needs: native
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout app
+        uses: actions/checkout@v4
+
+      # Same commit the native job built, so JNI exports and Kotlin signatures match.
+      - name: Checkout engine sources
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.ENGINE_REPO }}
+          ref: ${{ needs.native.outputs.engine_sha }}
+          path: .engine
+
+      - name: Vendor the engine's Android module
+        run: bash scripts/vendor-engine.sh .engine
 
       - name: Download native libraries
-        if: needs.native.result == 'success'
         uses: actions/download-artifact@v4
         with:
           name: jnilibs
@@ -183,15 +130,10 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: "8.11.1"
-
-      - name: Select Gradle command
-        run: |
-          if [ -f ./gradlew ]; then chmod +x ./gradlew; echo "GRADLE_CMD=./gradlew" >> "$GITHUB_ENV"
-          else echo "GRADLE_CMD=gradle" >> "$GITHUB_ENV"; fi
+          gradle-version: ${{ env.GRADLE_VERSION }}
 
       - name: Build APKs
-        run: $GRADLE_CMD assembleDebug assembleRelease --stacktrace
+        run: gradle assembleDebug assembleRelease --stacktrace
 
       - uses: actions/upload-artifact@v4
         with:
