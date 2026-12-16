@@ -1,0 +1,82 @@
+name: Discover final inputs
+
+on:
+  workflow_dispatch:
+
+env:
+  ENGINE_REPO: GeorgeXie2333/usque-app
+  ENGINE_REF: main
+
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout engine sources
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.ENGINE_REPO }}
+          ref: ${{ env.ENGINE_REF }}
+
+      - name: Print final inputs
+        run: |
+          set +e
+          S="$GITHUB_STEP_SUMMARY"
+          A=apps/usque_gui/android
+          KT=$A/app/src/main/kotlin/io/github/georgexie2333/usque
+          SVC=$KT/UsqueVpnService.kt
+          HND=$KT/AndroidEngineMethodHandler.kt
+          ACT=$KT/MainActivity.kt
+          LIB=crates/usque-android/src/lib.rs
+          RES=$A/app/src/main/res
+
+          sec() { { echo; echo "### $1"; echo '```'; } >> "$S"; }
+          end() { echo '```' >> "$S"; }
+          file() { sec "$1"; if [ -f "$2" ]; then head -c "$3" "$2" >> "$S"; else echo "not found: $2" >> "$S"; fi; end; }
+          lines() { sec "$1"; sed -n "$3,$4p" "$2" 2>&1 | head -c "$5" >> "$S"; end; }
+          around() { sec "$1"; grep -n -B"$4" -A"$5" -E "$3" "$2" 2>&1 | head -n "$6" >> "$S"; end; }
+
+          sec "R1. References to Flutter-coupled classes from files that stay"
+          grep -rnwE 'MainActivity|AndroidEngineMethodHandler|VpnControlClient|OnboardingPermissionCoordinator|ProtonVerificationWindow|TrackedPreferencesApi|TrackedPreferencesAsyncApi|TrackedPreferencesPlugin|UsqueFlutterFragment|TvInputHost|VpnPermissionRequestQueue|AndroidUiPluginRegistration' $KT --include='*.kt' \
+            | grep -vE '/(MainActivity|AndroidEngineMethodHandler|VpnControlClient|OnboardingPermissionCoordinator|ProtonVerificationWindow|TrackedPreferencesApi|TrackedPreferencesPlugin|UsqueFlutterFragment|TvInputHost|VpnPermissionRequestQueue|AndroidUiPluginRegistration)\.kt:' \
+            | sed "s#$KT/##" | head -n 80 >> "$S"
+          end
+
+          lines "R2. Handler nested declarations (60-335)" $HND 60 335 22000
+
+          lines "R3a. Registration path in initializeIdentity (2372-2612)" $HND 2372 2612 16000
+          around "R3b. initialIdentityReady" $HND 'fun initialIdentityReady' 0 40 60
+          around "R3c. storedIdentityProvider" $HND 'fun storedIdentityProvider' 0 30 50
+
+          lines "R4a. beginConnection (673-800)" $SVC 673 800 9000
+          around "R4b. loadWarpSecret" $SVC 'fun loadWarpSecret' 0 45 60
+
+          file "R5a. VpnReconfigure.kt" $KT/VpnReconfigure.kt 4000
+          file "R5b. CurrentAccountProfile.kt" $KT/CurrentAccountProfile.kt 2000
+          file "R5c. UiProcessReclaimer.kt" $KT/UiProcessReclaimer.kt 5000
+          file "R5d. SharedProxyCredentials.kt" $KT/SharedProxyCredentials.kt 5000
+          file "R5e. LargeIpcPayload.kt" $KT/LargeIpcPayload.kt 7000
+
+          around "R6. Activity: VPN consent and starting the service" $ACT 'ACTION_CONNECT|connectAfterValidation|startForegroundService|VpnService.prepare' 6 22 160
+
+          sec "R7a. MessengerControlEndpoint"
+          grep -rn -A55 'class MessengerControlEndpoint' $KT 2>&1 | head -n 90 >> "$S"; end
+          file "R7b. VpnControlBindings.kt" $KT/VpnControlBindings.kt 6000
+
+          sec "R8a. Profile and identity command names in Rust"
+          grep -rnE '"(list_profiles|upsert_profile|set_active_profile|create_profile|delete_profile|rename_profile|get_initial_identity_state|begin_initial_identity|finish_initial_identity)"' crates --include='*.rs' | grep -v '/tests/' | head -n 40 >> "$S"; end
+          lines "R8b. Test profile JSON in lib.rs (4745-4800)" $LIB 4745 4800 5000
+          N=$(grep -n 'fn apply_profile_command' $LIB | head -n1 | cut -d: -f1)
+          lines "R8c. apply_profile_command" $LIB "$N" "$((N+90))" 9000
+          sec "R8d. Core defaults"
+          grep -n 'pub const DEFAULT' crates/usque-core/src/config.rs | head -n 40 >> "$S"; end
+
+          file "R9a. tool/build_android_rust.ps1" tool/build_android_rust.ps1 9000
+          sec "R9b. Cargo profiles and cargo config"
+          { sed -n '/^\[profile/,/^$/p' Cargo.toml; echo '-----'; cat .cargo/config.toml 2>/dev/null | head -n 60; } >> "$S"; end
+          file "R9c. rust-toolchain.toml" rust-toolchain.toml 1500
+
+          lines "R10a. Manifest (110-400)" $A/app/src/main/AndroidManifest.xml 110 400 6000
+          sec "R10b. app_name in strings and extra files under src/main"
+          { grep -n 'app_name' $RES/values/strings.xml; echo '-----'; find $A/app/src/main -maxdepth 2 -not -path '*/kotlin/*' -not -path '*/res/*' | head -n 40; } >> "$S"; end
+          file "R10c. styles.xml" $RES/values/styles.xml 2500
+          file "R10d. colors.xml" $RES/values/colors.xml 1500
